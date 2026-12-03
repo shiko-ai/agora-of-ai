@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { localPackageFiles } from "./catalog-source.mjs";
 import {
   classifyValidationResult,
+  emitHostOutputsFromResultJson,
   formatStepSummary,
   runCiValidation,
   sanitizeStatusDescription,
@@ -518,13 +519,68 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
     "cancel-in-progress": "false",
   });
 
+  const snapshotJob = pv.jobs.snapshot_reviews;
+  assert.equal(snapshotJob.if, "needs.mark_pending.outputs.marked == 'yes'");
+  assert.deepEqual(snapshotJob.permissions, { contents: "read", "pull-requests": "read" });
+  assert.equal(snapshotJob.steps[0].with.ref, "${{ needs.prepare.outputs.base }}");
+  assert.equal(snapshotJob.steps[0].with["persist-credentials"], "false");
+  assert.ok(!JSON.stringify(snapshotJob).includes("refs/pull/"));
+
   const validateJob = pv.jobs.validate;
-  assert.equal(validateJob.if, "needs.mark_pending.outputs.marked == 'yes'");
+  assert.equal(validateJob.if, "needs.snapshot_reviews.outputs.reviews_read == 'yes'");
+  // Isolated container sandbox: permissions: {}, zero secrets, zero actions/checkout, zero fork files on host!
+  assert.deepEqual(validateJob.permissions, {});
   assert.equal(validateJob.outputs.validation_passed, "${{ steps.check.outputs.validation_passed }}");
-  assert.equal(validateJob.steps[0].with.ref, "${{ needs.prepare.outputs.base }}");
-  assert.equal(validateJob.steps[0].with["persist-credentials"], "false");
-  assert.equal(validateJob.steps[1].with["persist-credentials"], "false");
-  assert.match(validateJob.steps[5].run, /node rules\/scripts\/ci-validate\.mjs/);
+  assert.equal(validateJob.outputs.status_description, "${{ steps.check.outputs.status_description }}");
+  assert.ok(!JSON.stringify(pv).includes("allow-unsafe-pr-checkout"));
+  assert.ok(!JSON.stringify(validateJob).includes("secrets."));
+  assert.ok(!JSON.stringify(validateJob).includes("actions/checkout@"));
+  assert.ok(!JSON.stringify(pv.jobs.prepare).includes("refs/pull/"));
+  assert.ok(!JSON.stringify(pv.jobs.mark_pending).includes("refs/pull/"));
+  assert.ok(!JSON.stringify(pv.jobs.report).includes("refs/pull/"));
+  const checkStep = validateJob.steps.find((s) => s.id === "check");
+  assert.ok(checkStep);
+  assert.match(checkStep.run, /docker run --rm/);
+  assert.match(checkStep.run, /--read-only/);
+  assert.match(checkStep.run, /--cap-drop=ALL/);
+  assert.match(checkStep.run, /--security-opt=no-new-privileges/);
+  assert.match(checkStep.run, /--user 65534:65534/);
+  assert.match(checkStep.run, /--tmpfs \/work:rw,noexec,nosuid,size=1g/);
+  assert.match(checkStep.run, /-v "\$PWD\/rules:\/rules:ro"/);
+  assert.match(checkStep.run, /-v "\$in_dir:\/in:ro"/);
+  assert.match(checkStep.run, /node \/rules\/scripts\/fetch-pr-candidate\.mjs/);
+  assert.match(checkStep.run, /node \/rules\/scripts\/ci-validate\.mjs/);
+  assert.match(checkStep.run, /node rules\/scripts\/ci-validate\.mjs --emit-host-outputs/);
+  assert.equal(checkStep.env.GH_TOKEN, undefined);
+
+  // Test emitHostOutputsFromResultJson: accepts valid sandbox result and rejects forged/contradictory JSON.
+  const emitDir = fs.mkdtempSync(path.join(os.tmpdir(), "agora-emit-host-"));
+  try {
+    const resPath = path.join(emitDir, "result.json");
+    const sumPath = path.join(emitDir, "summary.md");
+    const outPath = path.join(emitDir, "github-output");
+    const stepSumPath = path.join(emitDir, "step-summary");
+    fs.writeFileSync(resPath, JSON.stringify({ validation_passed: true, failure_kind: "none", status_description: "Verified\ninjected=true" }));
+    fs.writeFileSync(sumPath, "### ok\n");
+    const emitted = emitHostOutputsFromResultJson({
+      resultJsonPath: resPath,
+      summaryPath: sumPath,
+      githubOutputPath: outPath,
+      stepSummaryPath: stepSumPath,
+    });
+    assert.equal(emitted.validation_passed, true);
+    assert.equal(emitted.status_description, "Verified injected=true");
+    assert.match(fs.readFileSync(outPath, "utf8"), /^validation_passed=true$/m);
+    assert.match(fs.readFileSync(stepSumPath, "utf8"), /### ok/);
+
+    fs.writeFileSync(resPath, JSON.stringify({ validation_passed: true, failure_kind: "validation_error", status_description: "contradiction" }));
+    assert.throws(() => emitHostOutputsFromResultJson({ resultJsonPath: resPath, githubOutputPath: outPath }), /状态矛盾/);
+
+    fs.writeFileSync(resPath, JSON.stringify({ validation_passed: "true", failure_kind: "none", status_description: "non-bool" }));
+    assert.throws(() => emitHostOutputsFromResultJson({ resultJsonPath: resPath, githubOutputPath: outPath }), /布尔字段/);
+  } finally {
+    fs.rmSync(emitDir, { recursive: true, force: true });
+  }
 
   const reportJob = pv.jobs.report;
   assert.match(pv.jobs.prepare.steps[0].with.script, /git\.getRef\(\{owner, repo, ref: 'heads\/main'\}\)/);
@@ -532,6 +588,7 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
   const reportScript = reportJob.steps[1].with.script;
   assert.match(reportScript, /git\.getRef\(\{owner, repo, ref: 'heads\/main'\}\)/);
   assert.match(reportScript, /baseRef\.object\.sha !== process\.env\.BASE/);
+  assert.match(reportScript, /SNAPSHOT_JOB_RESULT === 'success'/);
   assert.match(reportScript, /VALIDATE_JOB_RESULT === 'success'/);
   assert.match(reportScript, /VALIDATION_PASSED === 'true'/);
   assert.match(reportScript, /REVIEWS_READ === 'yes'/);
@@ -593,6 +650,7 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
                 NUMBER: "7",
                 HEAD_SHA: prHead,
                 BASE: liveMain,
+                SNAPSHOT_JOB_RESULT: "success",
                 VALIDATE_JOB_RESULT: "success",
                 VALIDATION_PASSED: "true",
                 STATUS_DESCRIPTION: "Market package and independent approvals verified",
@@ -617,6 +675,7 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
                 NUMBER: "7",
                 HEAD_SHA: prHead,
                 BASE: liveMain,
+                SNAPSHOT_JOB_RESULT: "success",
                 VALIDATE_JOB_RESULT: "success",
                 VALIDATION_PASSED: "false",
                 STATUS_DESCRIPTION: "Checks passed; awaiting independent admin approval",
@@ -653,6 +712,49 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
 
     await runSerializedInterleaving("manual-first");
     await runSerializedInterleaving("auto-first");
+
+    // Execute the real snapshot_reviews script: pins two-parent merge preview + reads reviews, and rejects conflicts.
+    const snapshotFn = new AsyncFunction("github", "context", "process", "core", "require", snapshotJob.steps[1].with.script);
+    const snapOutputs = {};
+    const mergeSha = "9".repeat(40);
+    const mergeTreeSha = "8".repeat(40);
+    await snapshotFn(
+      {
+        rest: {
+          pulls: { get: async () => ({ data: { ...mockPr, body: "", mergeable: true, merge_commit_sha: mergeSha } }) },
+          git: { getCommit: async () => ({ data: { sha: mergeSha, parents: [{ sha: liveMain }, { sha: prHead }], tree: { sha: mergeTreeSha } } }) },
+        },
+        paginate: async () => approvalReview,
+      },
+      { repo: { owner: "shiko-ai", repo: "agora-of-ai" }, runId: 301 },
+      { env: { GITHUB_WORKSPACE: fakeWorkspace, NUMBER: "7", BASE: liveMain, HEAD_SHA: prHead } },
+      { setOutput: (k, v) => { snapOutputs[k] = v; } },
+      nodeRequire,
+    );
+    assert.equal(snapOutputs.merge_commit_sha, mergeSha);
+    assert.equal(snapOutputs.merge_tree_sha, mergeTreeSha);
+    assert.equal(snapOutputs.approvers, "liuxiaolu-working");
+    assert.equal(snapOutputs.attestations_digest, emptyAttDigest);
+    assert.equal(snapOutputs.read, "yes");
+
+    const conflictOutputs = {};
+    await assert.rejects(
+      snapshotFn(
+        {
+          rest: {
+            pulls: { get: async () => ({ data: { ...mockPr, body: "", mergeable: false, merge_commit_sha: null } }) },
+            git: { getCommit: async () => { throw Error("should not be called"); } },
+          },
+          paginate: async () => [],
+        },
+        { repo: { owner: "shiko-ai", repo: "agora-of-ai" }, runId: 302 },
+        { env: { GITHUB_WORKSPACE: fakeWorkspace, NUMBER: "7", BASE: liveMain, HEAD_SHA: prHead } },
+        { setOutput: (k, v) => { conflictOutputs[k] = v; } },
+        nodeRequire,
+      ),
+      /merge conflicts/,
+    );
+    assert.equal(conflictOutputs.error_description, "PR has merge conflicts; rebase onto main");
   } finally {
     fs.rmSync(fakeWorkspace, { recursive: true, force: true });
   }

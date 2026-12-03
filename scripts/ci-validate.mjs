@@ -280,6 +280,15 @@ export function runCiValidation(opts) {
     manifestOutput,
   });
 
+  const resultPayload = {
+    validation_passed: classification.passed,
+    failure_kind: classification.failureKind,
+    status_description: classification.statusDescription,
+  };
+  if (opts["result-json"]) {
+    fs.writeFileSync(opts["result-json"], JSON.stringify(resultPayload, null, 2) + "\n", "utf8");
+  }
+
   writeGithubOutputs(opts["github-output"], {
     validation_passed: classification.passed ? "true" : "false",
     failure_kind: classification.failureKind,
@@ -301,18 +310,46 @@ export function runCiValidation(opts) {
 
   if (validateOutput) console.log(validateOutput);
   if (manifestOutput) console.log(manifestOutput);
-  console.log(
-    JSON.stringify({
-      validation_passed: classification.passed,
-      failure_kind: classification.failureKind,
-      status_description: classification.statusDescription,
-    }),
-  );
+  console.log(JSON.stringify(resultPayload));
 
   return {
     validateExit: valRes.status,
     manifestExit: buildRes.status,
     classification,
+  };
+}
+
+const ALLOWED_FAILURE_KINDS = new Set(["none", "awaiting_approval", "validation_error", "manifest_error", "infra_error"]);
+
+export function emitHostOutputsFromResultJson({ resultJsonPath, summaryPath, githubOutputPath, stepSummaryPath }) {
+  if (!resultJsonPath || !fs.existsSync(resultJsonPath)) {
+    throw Error("沙箱未产出校验结果文件: " + resultJsonPath);
+  }
+  const raw = JSON.parse(fs.readFileSync(resultJsonPath, "utf8"));
+  if (!raw || typeof raw !== "object" || typeof raw.validation_passed !== "boolean") {
+    throw Error("沙箱结果缺少合法布尔字段 validation_passed");
+  }
+  if (!ALLOWED_FAILURE_KINDS.has(raw.failure_kind)) {
+    throw Error("沙箱结果 failure_kind 非法: " + String(raw.failure_kind));
+  }
+  if (raw.validation_passed && raw.failure_kind !== "none") {
+    throw Error("沙箱结果状态矛盾: validation_passed=true 时 failure_kind 必须为 none");
+  }
+  const description = sanitizeStatusDescription(raw.status_description || "Market validation finished");
+  writeGithubOutputs(githubOutputPath, {
+    validation_passed: raw.validation_passed ? "true" : "false",
+    failure_kind: raw.failure_kind,
+    status_description: description,
+  });
+  if (summaryPath && stepSummaryPath && fs.existsSync(summaryPath)) {
+    const summaryBytes = fs.readFileSync(summaryPath);
+    const capped = summaryBytes.subarray(0, 128 * 1024).toString("utf8");
+    fs.appendFileSync(stepSummaryPath, capped + "\n", "utf8");
+  }
+  return {
+    validation_passed: raw.validation_passed,
+    failure_kind: raw.failure_kind,
+    status_description: description,
   };
 }
 
@@ -327,7 +364,18 @@ const isDirectRun = (() => {
 
 if (isDirectRun) {
   try {
-    runCiValidation(parseCli(process.argv.slice(2)));
+    if (process.argv.includes("--emit-host-outputs")) {
+      const opts = parseCli(process.argv.slice(2).filter((a) => a !== "--emit-host-outputs"));
+      const emitted = emitHostOutputsFromResultJson({
+        resultJsonPath: opts["result-json"],
+        summaryPath: opts["summary-file"],
+        githubOutputPath: opts["github-output"],
+        stepSummaryPath: opts["step-summary"],
+      });
+      console.log(JSON.stringify(emitted));
+    } else {
+      runCiValidation(parseCli(process.argv.slice(2)));
+    }
   } catch (err) {
     console.error("✗ " + err.message);
     process.exit(1);
