@@ -209,6 +209,8 @@ test("fetchPrCandidate preserves real two-parent multi-commit pin & dependency_l
     assert.equal(git(candidateDir, ["rev-parse", "HEAD"]).trim(), mergeSha);
     assert.equal(git(candidateDir, ["rev-parse", "HEAD^1"]).trim(), baseSha);
     assert.equal(git(candidateDir, ["rev-parse", "HEAD^2"]).trim(), c2Sha);
+    assert.equal(git(candidateDir, ["rev-parse", "--is-shallow-repository"]).trim(), "false");
+    assert.equal(git(candidateDir, ["remote"]).trim(), "", "预览仓库不应保留指向宿主规则目录的 origin");
 
     // Verify exact parity with the real two-parent merge preview for per-item commit_sha pins & dependency_lock!
     const candCatalogCopy = path.join(dir, "cand-build");
@@ -330,6 +332,12 @@ test("fetchPrCandidate rejects commit/parent/tree mismatch and blocks git submod
       () => fetchPrCandidate({ ...common, candidateDir: path.join(dir, "bad-tree"), mergeTreeSha: "3".repeat(40) }),
       /树摘要.*不一致/,
     );
+
+    const emptyRules = path.join(dir, "empty-rules");
+    git(dir, ["init", "--quiet", emptyRules]);
+    const missingBase = path.join(dir, "unverified-base");
+    assert.throws(() => fetchPrCandidate({ ...common, rulesDir: emptyRules, candidateDir: missingBase }));
+    assert.equal(fs.existsSync(missingBase), false);
 
     // Submodule (160000) in PR tree MUST be rejected BEFORE checkout writes it to disk.
     const subWork = path.join(dir, "sub-work");
