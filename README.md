@@ -49,14 +49,16 @@ Shiko 生态独立开源社区市场仓库，与官方内置资源仓（`market-
 
 ## 已审发行的下载映射
 
-平台可将 `MARKET_PUBLIC_DELIVERY_SOURCE` 指向已合并提交中的 [release-assets.json](release-assets.json)。这份清单把版本和发行提交绑定到实际下载文件及其 SHA-256。发布新的下载映射时，从当次已审目录生成完整清单，再从同一检出逐项复验。
+平台可将 `MARKET_PUBLIC_DELIVERY_SOURCE` 指向已合并提交中的 [release-assets.json](release-assets.json)。这份清单把版本和发行提交绑定到实际下载文件及其 SHA-256。目录包含多文件 Skill 时，先把 GitHub 的不可变 Release 回执保存到 `RECEIPTS_JSON` 指向的文件，把回下载的原名 ZIP 放到 `ASSET_DIR` 指向的目录。用同一检出生成并复验完整映射。
 
 ```sh
-node scripts/release-assets.mjs --snapshot manifest.json --scope github_release --out release-assets.json
-node scripts/release-assets.mjs --verify --in release-assets.json
+node scripts/release-assets.mjs --snapshot manifest.json --scope github_release \
+  --receipts "$RECEIPTS_JSON" --verified-assets-dir "$ASSET_DIR" --out release-assets.json
+node scripts/release-assets.mjs --verify --in release-assets.json \
+  --receipts "$RECEIPTS_JSON" --assets-dir "$ASSET_DIR"
 ```
 
-当前 28 项各有一个可下载的正文或配置文件。目录含多文件 Skill 时，在上述两条命令中均传入 `--receipts` 指定 GitHub 的实际资产回执，并同时传入 `--assets-dir`（或 `--verified-assets-dir`）指向从准备产物或 Release 回下载的同一份已核 ZIP 目录；发行器会直接按固定 Git 树解压核验该 ZIP 的路径、Unix 模式与原始字节，并将映射与回执绑定到该份已核 ZIP（不依赖本机 zlib 重压缩结果）。目录和映射经审阅合并后，部署使用同一已审快照中的文件。
+发行器按固定 Git 树核对 ZIP 内各文件的路径、Unix 模式与原始字节，再核对回执中的资产 ID、大小和 SHA-256。仅含单文件下载的目录可省略回执和 ZIP 目录参数。部署时从同一已审快照读取目录和映射。
 
 ## 多文件 Skill 的发行 ZIP
 

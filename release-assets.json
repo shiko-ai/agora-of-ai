@@ -3,9 +3,9 @@
   "format": "agora-release-assets-v1",
   "repo": "shiko-ai/agora-of-ai",
   "scope": "github_release",
-  "head_sha": "922f587ac19c6560bcfedc2835530e93513bc6bb",
-  "generated_at": "2026-12-02T04:08:08.073Z",
-  "entry_count": 28,
+  "head_sha": "9cf5d83fd68f6bf4bb6f653f9343245d1f7b1554",
+  "generated_at": "2026-12-03T04:10:17.271Z",
+  "entry_count": 29,
   "entries": [
     {
       "repo": "shiko-ai/agora-of-ai",
@@ -1179,6 +1179,62 @@
         "commit_sha": "fd254a04ec9ed90aac806a6300038544fb2b52ed",
         "repo_path": "secretary-templates/warm-companion/secretary.json",
         "raw_url": "https://raw.githubusercontent.com/shiko-ai/agora-of-ai/fd254a04ec9ed90aac806a6300038544fb2b52ed/secretary-templates/warm-companion/secretary.json"
+      }
+    },
+    {
+      "repo": "shiko-ai/agora-of-ai",
+      "id": "skills/first-batch-notes",
+      "type": "skill",
+      "source": "community",
+      "version": "1.0.0",
+      "commit_sha": "3a50a117993aa16b663c67e90433b88f6e664309",
+      "content_sha256": "f19f29148014ee3d7d9e8f5c866021bb58626e2a732799a8dda52e3aebe1a005",
+      "dependency_lock": [],
+      "kind": "skill_zip",
+      "filename": "first-batch-notes-1.0.0.zip",
+      "media_type": "application/zip",
+      "size": 482,
+      "sha256": "4e803d1e6286a6ab0f64255bacef5c506adf699f1832569fe8e7aa29e080ed4b",
+      "readme": {
+        "path": "readme.md",
+        "repo_path": "skills/first-batch-notes/readme.md",
+        "mode": "100644",
+        "size": 48,
+        "sha256": "5a71cdf685aebd4f430f678bb0c26bbc681381dc7dcea6ffa5f552f5b18782e6",
+        "raw_url": "https://raw.githubusercontent.com/shiko-ai/agora-of-ai/3a50a117993aa16b663c67e90433b88f6e664309/skills/first-batch-notes/readme.md"
+      },
+      "files": [
+        {
+          "path": "SKILL.md",
+          "repo_path": "skills/first-batch-notes/payload/SKILL.md",
+          "mode": "100644",
+          "size": 115,
+          "sha256": "2b8e1ad1b357c7c5115435ae55db89cd39a9d2bce8ee23e923bbe9805c4ae110"
+        },
+        {
+          "path": "assets/table.csv",
+          "repo_path": "skills/first-batch-notes/payload/assets/table.csv",
+          "mode": "100644",
+          "size": 21,
+          "sha256": "05389a4fe90f4c432e9681a3c6f57ad274c7deb2cd340fda3cae4148c7c49ea1"
+        },
+        {
+          "path": "references/example.md",
+          "repo_path": "skills/first-batch-notes/payload/references/example.md",
+          "mode": "100644",
+          "size": 22,
+          "sha256": "b4a1d0843073876c4a4a23f12fbea189494d49e408c6c48817d3b8cb8ec927f4"
+        }
+      ],
+      "github_asset": {
+        "repo": "shiko-ai/agora-of-ai",
+        "release_tag": "agora-asset-skills-first-batch-notes-v1.0.0-3a50a117993a",
+        "release_id": 467242303,
+        "release_immutable": true,
+        "asset_id": 825453748,
+        "asset_name": "first-batch-notes-1.0.0.zip",
+        "api_url": "https://api.github.com/repos/shiko-ai/agora-of-ai/releases/assets/825453748",
+        "download_url": "https://github.com/shiko-ai/agora-of-ai/releases/download/agora-asset-skills-first-batch-notes-v1.0.0-3a50a117993a/first-batch-notes-1.0.0.zip"
       }
     },
     {
