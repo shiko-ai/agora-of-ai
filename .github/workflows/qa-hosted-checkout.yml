@@ -1,0 +1,26 @@
+name: Hosted checkout ownership verification
+on:
+  push:
+    branches: [qa/hosted-pr-fetch-4970]
+permissions: {}
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Replay the original validation step with read-only public inputs
+        env:
+          QA_SHA: ${{ github.sha }}
+          MARKET_ADMINS: ${{ vars.MARKET_ADMINS || 'Xiao-Lu-Liu,liuxiaolu-working' }}
+          MARKET_APP_BOTS: ${{ vars.MARKET_APP_BOTS || 'shiko-market[bot]' }}
+          MARKET_INTAKE_PUBKEYS: ${{ vars.MARKET_INTAKE_PUBKEYS }}
+        run: |
+          set -euo pipefail
+          git init -q harness
+          git -C harness fetch -q --no-tags https://github.com/shiko-ai/agora-of-ai.git refs/heads/qa/hosted-pr-fetch-4970
+          git -C harness checkout -q --detach "$QA_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$QA_SHA"
+          python3 harness/.github/qa-hosted-checkout.py
