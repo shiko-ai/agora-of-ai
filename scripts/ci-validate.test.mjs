@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +18,34 @@ import { skillSubtreeDigest } from "./skill-v5.mjs";
 import { verifyIndexCommit } from "./verify-index-commit.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+
+test("both diagnostic streams are bounded plain text in the summary and preserve the producer's exit", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agora-diagnostics-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const capture = path.join(repoRoot, "scripts/capture-step-diagnostics.mjs");
+  const producer = path.join(dir, "producer.cjs");
+  fs.writeFileSync(producer, [
+    'process.stdout.write("Resource <notes> & files\\n");',
+    'process.stderr.write("Ordinary diagnostic\\n");',
+    'process.stdout.write("x".repeat(160 * 1024) + "end-of-diagnostic");',
+    'process.exitCode = 17;',
+  ].join("\n"));
+  for (const [phase, limit] of [["container", 64 * 1024], ["import", 8 * 1024]]) {
+    const summary = path.join(dir, phase);
+    const proc = spawnSync("bash", [
+      "-o", "pipefail", "-c", '"$1" "$2" 2>&1 | "$1" "$3" "$4"',
+      "capture", process.execPath, producer, capture, phase,
+    ], { env: { ...process.env, GITHUB_STEP_SUMMARY: summary }, encoding: "utf8" });
+    assert.equal(proc.status, 17);
+    assert.equal(proc.stdout + proc.stderr, "");
+    const text = fs.readFileSync(summary, "utf8");
+    assert.match(text, /Resource &lt;notes&gt; &amp; files/);
+    assert.match(text, /Ordinary diagnostic/);
+    assert.match(text, /Additional diagnostic output was omitted/);
+    assert.ok(!text.includes("end-of-diagnostic"));
+    assert.ok(Buffer.byteLength(text) < limit + 200);
+  }
+});
 
 function createIsolatedMarketRepo(targetDir, env) {
   fs.mkdirSync(targetDir, { recursive: true });
@@ -541,6 +569,8 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
   const checkStep = validateJob.steps.find((s) => s.id === "check");
   assert.ok(checkStep);
   assert.match(checkStep.run, /docker run --rm/);
+  assert.match(checkStep.run, /2>&1 \| node rules\/scripts\/capture-step-diagnostics\.mjs container \|\| docker_rc=\$\?/);
+  assert.match(checkStep.run, /2>&1 \| node rules\/scripts\/capture-step-diagnostics\.mjs import/);
   assert.match(checkStep.run, /--read-only/);
   assert.match(checkStep.run, /--cap-drop=ALL/);
   assert.match(checkStep.run, /--security-opt=no-new-privileges/);

@@ -344,14 +344,20 @@ function readSandboxOutput(file, limit, truncate = false) {
 
 export function emitHostOutputsFromResultJson({ resultJsonPath, summaryPath, githubOutputPath, stepSummaryPath }) {
   if (!resultJsonPath || !fs.existsSync(resultJsonPath)) {
-    throw Error("沙箱未产出校验结果文件: " + resultJsonPath);
+    throw Error("沙箱未产出校验结果文件");
   }
-  const raw = JSON.parse(readSandboxOutput(resultJsonPath, 16 * 1024));
+  const json = readSandboxOutput(resultJsonPath, 16 * 1024);
+  let raw;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    throw Error("沙箱结果不是有效 JSON");
+  }
   if (!raw || typeof raw !== "object" || typeof raw.validation_passed !== "boolean") {
     throw Error("沙箱结果缺少合法布尔字段 validation_passed");
   }
   if (!ALLOWED_FAILURE_KINDS.has(raw.failure_kind)) {
-    throw Error("沙箱结果 failure_kind 非法: " + String(raw.failure_kind));
+    throw Error("沙箱结果 failure_kind 非法");
   }
   if (raw.validation_passed && raw.failure_kind !== "none") {
     throw Error("沙箱结果状态矛盾: validation_passed=true 时 failure_kind 必须为 none");
@@ -387,13 +393,12 @@ if (isDirectRun) {
   try {
     if (process.argv.includes("--emit-host-outputs")) {
       const opts = parseCli(process.argv.slice(2).filter((a) => a !== "--emit-host-outputs"));
-      const emitted = emitHostOutputsFromResultJson({
+      emitHostOutputsFromResultJson({
         resultJsonPath: opts["result-json"],
         summaryPath: opts["summary-file"],
         githubOutputPath: opts["github-output"],
         stepSummaryPath: opts["step-summary"],
       });
-      console.log(JSON.stringify(emitted));
     } else {
       runCiValidation(parseCli(process.argv.slice(2)));
     }

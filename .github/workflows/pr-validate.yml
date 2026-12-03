@@ -291,6 +291,7 @@ jobs:
 
           docker_rc=0
           docker run --rm \
+            --log-driver=none \
             --read-only \
             --cap-drop=ALL \
             --security-opt=no-new-privileges \
@@ -348,15 +349,23 @@ jobs:
                 --author-attestation /in/market-attestations.json \
                 --result-json /out/result.json \
                 --summary-file /out/summary.md
-            ' || docker_rc=$?
+            ' 2>&1 | node rules/scripts/capture-step-diagnostics.mjs container || docker_rc=$?
 
           if [ -f "$out_dir/result.json" ]; then
-            node rules/scripts/ci-validate.mjs --emit-host-outputs \
+            if ! node rules/scripts/ci-validate.mjs --emit-host-outputs \
               --result-json "$out_dir/result.json" \
               --summary-file "$out_dir/summary.md" \
               --github-output "$GITHUB_OUTPUT" \
-              --step-summary "$GITHUB_STEP_SUMMARY"
+              --step-summary "$GITHUB_STEP_SUMMARY" \
+              2>&1 | node rules/scripts/capture-step-diagnostics.mjs import; then
+              echo "Validation result could not be imported. See the job summary." >&2
+              exit 1
+            fi
+          elif [ "$docker_rc" -eq 0 ]; then
+            echo "Validation result is missing. See the job summary." >&2
+            exit 1
           fi
+          echo "See the job summary for validation diagnostics."
           exit "$docker_rc"
 
   report:
