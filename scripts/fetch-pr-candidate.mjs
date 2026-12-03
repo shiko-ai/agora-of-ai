@@ -28,8 +28,6 @@ const ALLOWED_BLOB_MODES = new Set(["100644", "100755", "120000"]);
 const SAFE_GIT_ARGS = [
   "--no-replace-objects",
   "-c",
-  "safe.directory=*",
-  "-c",
   "credential.helper=",
   "-c",
   "core.hooksPath=/dev/null",
@@ -128,16 +126,17 @@ export function fetchPrCandidate({
   const absRules = path.resolve(rulesDir);
   const absCandidate = path.resolve(candidateDir);
 
-  fs.rmSync(absCandidate, { recursive: true, force: true });
-  fs.mkdirSync(path.dirname(absCandidate), { recursive: true });
-
-  // Clone local trusted base repo first so full main history is reused locally without auth.
-  git(path.dirname(absCandidate), ["clone", "--no-local", "--quiet", absRules, absCandidate], { env: cleanEnv });
-  const verifiedBase = git(absCandidate, ["rev-parse", "--verify", baseSha + "^{commit}"], { env: cleanEnv }).trim();
+  // The host owns this read-only checkout. Only this local read needs to trust its path.
+  const verifiedBase = git(absRules, ["-c", "safe.directory=" + absRules, "rev-parse", "--verify", baseSha + "^{commit}"], {
+    env: cleanEnv,
+  }).trim();
   check(verifiedBase === baseSha, `本地基准仓库缺少提交 ${baseSha}`);
-  git(absCandidate, ["checkout", "--quiet", "--detach", baseSha], { env: cleanEnv });
 
-  // Fetch GitHub's real two-parent merge preview anonymously (zero credentials).
+  fs.rmSync(absCandidate, { recursive: true, force: true });
+  fs.mkdirSync(absCandidate, { recursive: true });
+  git(absCandidate, ["init", "--quiet"], { env: cleanEnv });
+
+  // A full fetch of the merge ref brings both parent histories into the container-owned repository.
   const refSpec = `refs/pull/${num}/merge`;
   git(absCandidate, ["fetch", "--quiet", "--no-tags", remoteUrl, refSpec], { env: cleanEnv });
 
