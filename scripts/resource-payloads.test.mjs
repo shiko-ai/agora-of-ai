@@ -141,7 +141,7 @@ test("README-only packages fail and signed adapter and channel archives pass", t
     const dir = f.pack(id, type, "infra", { permissions, entrypoints: { readme: "readme.md" } });
     f.validate(/缺少 entrypoints\.plugin/);
     const entrypoints = { plugin: "adapter.tar.gz", signature: "adapter.tar.gz.signature.json", publisher_key: "publisher.pem" };
-    f.pack(id, type, "infra", { permissions, entrypoints });
+    f.pack(id, type, "infra", { version: "0.2.9", permissions, entrypoints });
     const staging = fs.mkdtempSync(path.join(f.root, "plugin-"));
     const pluginId = (type === "channel" ? "shiko.channel-" : "vortex.adapter.") + "example";
     const version = "0.2.9";
@@ -159,6 +159,9 @@ test("README-only packages fail and signed adapter and channel archives pass", t
     json(file, { ...statement, signature });
     fs.writeFileSync(path.join(dir, entrypoints.publisher_key), publicKey.export({ format: "pem", type: "spki" }));
     f.validate();
+    f.pack(id, type, "infra", { version: "0.2.10", permissions, entrypoints });
+    f.validate(/签名元数据或摘要不匹配/);
+    f.pack(id, type, "infra", { version, permissions, entrypoints });
     json(file, { ...statement, signature: Buffer.alloc(64).toString("base64") });
     f.validate(/Ed25519 签名无效/);
     json(file, { ...statement, signature });

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createPublicKey, verify } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { sha256, validVersion } from "./catalog.mjs";
 
 const targetSources = JSON.parse(fs.readFileSync(new URL("./harness-targets.json", import.meta.url)));
@@ -104,8 +105,18 @@ function validAvatar(avatar) {
   return bytes.length > 0 && bytes.length <= maxBytes && bytes.toString("base64") === encoded;
 }
 
+function checkTemplateLabels(entry, doc) {
+  for (const key of ["categories", "tags"]) {
+    const values = doc[key];
+    check(values === undefined || stringList(values) && (key !== "categories" || values.length <= 16)
+      && values.every(value => value.trim().length > 0 && [...value.trim()].length <= 40 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)),
+    `${entry}.${key} 必须为有效的单行标签列表`);
+  }
+}
+
 function identity(doc, target, manifest, requireRef) {
   check(doc.harness === target, "identity.harness 必须与 compat.target_id 一致");
+  checkTemplateLabels("identity", doc);
   for (const key of ["model", "reasoningEffort", "systemPrompt"]) {
     check(doc[key] === undefined || typeof doc[key] === "string", `identity.${key} 必须是字符串`);
   }
@@ -238,11 +249,12 @@ function skill(dir, file) {
   }
 }
 
-function plugin(type, archive, files) {
+function plugin(type, slug, version, archive, files) {
   check(archive.endsWith(".tar.gz") && files.signature && files.publisher_key,
     "插件需要 .tar.gz 载荷、signature 和 publisher_key 入口");
   const { pluginId, version: signedVersion, target, sha256: digest, signature } = json(files.signature);
-  check(nonEmpty(pluginId) && validVersion(signedVersion) && nonEmpty(target)
+  const expectedPluginId = (type === "channel" ? "shiko.channel-" : "vortex.adapter.") + slug;
+  check(pluginId === expectedPluginId && validVersion(signedVersion) && signedVersion === version && nonEmpty(target)
     && sha256(fs.readFileSync(archive)) === digest && nonEmpty(signature), "插件签名元数据或摘要不匹配");
   const statement = { pluginId, version: signedVersion, target, sha256: digest };
   const pem = fs.readFileSync(files.publisher_key, "utf8").trim();
@@ -252,6 +264,10 @@ function plugin(type, archive, files) {
     "插件 Ed25519 签名无效");
   const tar = args => execFileSync("tar", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const entries = tar(["-tf", archive]).split(/\r?\n/).filter(Boolean);
+  check(entries.every(entry => entry.replace(/^\.\/|\/$/g, "").split("/").every(part =>
+    part && part !== "." && part !== ".." && !/[\\:\x00-\x1f]/.test(part))), "插件归档包含非法路径");
+  check(tar(["-tvf", archive]).split(/\r?\n/).filter(Boolean).every(line => line[0] === "-" || line[0] === "d"),
+    "插件归档只允许普通文件和目录");
   const manifest = entries.find(entry => entry.replace(/^\.\//, "") === "plugin.json");
   check(manifest, "插件归档缺少 plugin.json");
   const doc = JSON.parse(tar(["-xOf", archive, "--", manifest]));
@@ -263,7 +279,73 @@ function plugin(type, archive, files) {
   "插件归档缺少匹配的类型、能力或可执行入口");
 }
 
-export function validatePayload({ slug, absDir, expected }, manifest) {
+const templateFields = {
+  identity: ["harness", "systemPrompt"],
+  group: ["updatedAt", "leadMemberId", "rules", "members"],
+  secretary: ["identity", "bio", "soul", "memory"],
+  preset: ["supportedProtocols", "defaultUpstreamUrl", "defaultAuthMode", "capabilities"],
+};
+const providerCapabilities = ["listModels", "queryQuota", "classifyError"];
+
+function publicPresetUrl(value) {
+  if (!httpUrl(value) || !/^https?:\/\//i.test(value) || /[?#\\\s]/u.test(value)) return false;
+  try {
+    const pathname = path.posix.normalize(decodeURIComponent(new URL(value).pathname));
+    return !/^\/(?:Users\/|home\/|private\/|tmp\/|Volumes\/|var\/folders\/|[a-z]:[\\/])/i.test(pathname);
+  } catch { return false; }
+}
+
+function legacyPreserved(obj, priorObj, key) {
+  return record(priorObj) && Object.hasOwn(priorObj, key) && isDeepStrictEqual(obj[key], priorObj[key]);
+}
+
+function onlyPublicOrPreserved(obj, priorObj, allowed) {
+  const keys = new Set([
+    ...Object.keys(obj),
+    ...(record(priorObj) ? Object.keys(priorObj) : []),
+  ]);
+  for (const key of keys) {
+    if (allowed.includes(key)) continue;
+    if (!Object.hasOwn(obj, key) || !legacyPreserved(obj, priorObj, key)) return false;
+  }
+  return true;
+}
+
+function publicTemplate(entry, doc, priorDoc) {
+  checkTemplateLabels(entry, doc);
+  const allowed = ["specVersion", "id", "name", "description", "categories", "tags", ...templateFields[entry]];
+  check(onlyPublicOrPreserved(doc, priorDoc, allowed), `${entry} 包含本机配置或未声明字段`);
+  if (entry === "group") {
+    const priorMembers = new Map(
+      Array.isArray(priorDoc?.members)
+        ? priorDoc.members.filter(m => record(m) && typeof m.id === "string").map(m => [m.id, m])
+        : [],
+    );
+    check(Array.isArray(doc.members) && doc.members.every(member => {
+      if (!record(member)) return false;
+      const priorMember = priorMembers.get(member.id);
+      if (typeof member.identity !== "string" && !legacyPreserved(member, priorMember, "harness")) return false;
+      return onlyPublicOrPreserved(member, priorMember, ["id", "name", "role", "identity"]);
+    }), "group.members 只能声明公开角色与锁定身份");
+  }
+  if (entry === "preset") {
+    const legacyTiered = doc.tiers !== undefined
+      && legacyPreserved(doc, priorDoc, "tiers")
+      && legacyPreserved(doc, priorDoc, "default_tier");
+    if (!legacyTiered || doc.capabilities !== undefined || priorDoc?.capabilities !== undefined) {
+      const priorCaps = record(priorDoc?.capabilities) ? priorDoc.capabilities : undefined;
+      check(
+        record(doc.capabilities) && onlyPublicOrPreserved(doc.capabilities, priorCaps, providerCapabilities),
+        "preset.capabilities 包含未知能力",
+      );
+    }
+    if (doc.defaultUpstreamUrl !== undefined && !legacyPreserved(doc, priorDoc, "defaultUpstreamUrl")) {
+      check(publicPresetUrl(doc.defaultUpstreamUrl), "preset.defaultUpstreamUrl 必须是无凭据、查询或片段的公开 HTTP(S) 地址");
+    }
+  }
+}
+
+export function validatePayload({ slug, absDir, expected }, manifest, priorDoc = null) {
   const target = recommendedTarget(manifest.compat, expected.type === "identity_template");
   const entry = entryByType[expected.type];
   check(record(manifest.entrypoints) && Object.hasOwn(manifest.entrypoints, entry), `缺少 entrypoints.${entry}`);
@@ -271,7 +353,7 @@ export function validatePayload({ slug, absDir, expected }, manifest) {
     .map(([name, rel]) => [name, fileIn(absDir, rel, "entrypoints." + name)]));
   const file = files[entry];
   if (entry === "skill") return skill(manifest.entrypoints.skill === "payload/SKILL.md" ? path.dirname(file) : absDir, file);
-  if (entry === "plugin") return plugin(expected.type, file, files);
+  if (entry === "plugin") return plugin(expected.type, slug, manifest.version, file, files);
   const doc = json(file);
   check(record(doc), `${entry} 必须是对象`);
   if (entry === "mcp" && Object.hasOwn(doc, "mcpServers")) return mcp(doc, slug);
@@ -280,6 +362,10 @@ export function validatePayload({ slug, absDir, expected }, manifest) {
   `${entry} 需要有效的 specVersion、id 和 name`);
   if (doc.description !== undefined) check(nonEmpty(doc.description), `${entry}.description 无效`);
   if (doc.tags !== undefined) check(stringList(doc.tags), `${entry}.tags 必须是字符串数组`);
+  if (manifest.owner_github !== "official" && Object.hasOwn(templateFields, entry)) {
+    if (doc.categories !== undefined) check(stringList(doc.categories), `${entry}.categories 必须是字符串数组`);
+    publicTemplate(entry, doc, priorDoc);
+  }
   const requireRef = references(manifest.dependencies ?? {});
   switch (entry) {
     case "identity": return identity(doc, target, manifest, requireRef);

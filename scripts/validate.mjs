@@ -11,7 +11,7 @@ import { compareVersions, makeCatalog, packageFilesHash, validVersion } from "./
 import { gitJson, localPackageFiles, readSnapshot } from "./catalog-source.mjs";
 import { dependencyCategories, validatePayload } from "./resource-payloads.mjs";
 import { validAuthorAttestation } from "./author-attestation.mjs";
-import { readUpstreamSkill, sealedSkillPayload, v5Skill } from "./skill-v5.mjs";
+import { githubId, githubLogin, readUpstreamSkill, sealedSkillPayload, v5Skill } from "./skill-v5.mjs";
 import { v4Mcp } from "./mcp-v4.mjs";
 
 export const DEFAULT_ADMINS = ["xiao-lu-liu", "liuxiaolu-working"];
@@ -28,6 +28,7 @@ export const CATEGORY_MAP = {
 };
 
 const GENERATED_ROOT_FILES = new Set(["manifest.json", "owners.json"]);
+const TEMPLATE_ENTRIES = { identity_template: "identity", group_template: "group", secretary_template: "secretary", provider_preset: "preset" };
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
 const TEXT_EXTS = new Set([".json", ".md", ".txt", ".yml", ".yaml", ".toml", ".js", ".mjs", ".ts", ".py", ".sh", ".env", ".pem", ".key"]);
@@ -193,7 +194,7 @@ function validatePermissions(id, permissions) {
   }
 }
 
-function validateItem(item, taxonomy, allIds, released) {
+function validateItem(item, taxonomy, allIds, released, activeItems) {
   const { id, slug, absDir, expected } = item;
   if (!SLUG_RE.test(slug)) {
     fail(`${id}: 目录名不合法，仅允许小写字母/数字/短横线且长度 3–64`);
@@ -259,8 +260,11 @@ function validateItem(item, taxonomy, allIds, released) {
     }
     item.deps = deps;
     item.manifest = manifest;
+    const prior = (manifest.version && released.get(id + "@" + manifest.version))
+      || activeRelease(activeItems, released, id);
+    const priorDoc = archivedTemplateDoc(id, prior, expected.type);
     try {
-      validatePayload(item, manifest);
+      validatePayload(item, manifest, priorDoc);
     } catch (error) {
       fail(`${id}: ${error.message}`);
     }
@@ -306,12 +310,35 @@ function checkCycles(items) {
   for (const id of items.keys()) dfs(id, []);
 }
 
+function latestRelease(released, itemId) {
+  return [...released.values()].filter(release => release.id === itemId).sort((a, b) => compareVersions(b.version, a.version))[0];
+}
+
+function activeRelease(activeItems, released, itemId) {
+  const current = activeItems?.get(itemId);
+  if (current?.version) {
+    const match = released.get(itemId + "@" + current.version);
+    if (match) return match;
+    if (typeof current.commit_sha === "string") return { id: itemId, version: current.version, commit_sha: current.commit_sha };
+  }
+  return latestRelease(released, itemId);
+}
+
 function archivedManifest(itemId, release) {
   if (!release || !/^[0-9a-f]{40}$/.test(release.commit_sha) || !fs.existsSync(path.join(ROOT, ".git"))) return null;
   return gitJson(ROOT, release.commit_sha, itemId + "/manifest.json");
 }
 
-function checkPrGovernance(parsed, items, released) {
+function archivedTemplateDoc(itemId, release, type) {
+  const entry = Object.hasOwn(TEMPLATE_ENTRIES, type) ? TEMPLATE_ENTRIES[type] : undefined;
+  if (!entry) return null;
+  const old = archivedManifest(itemId, release);
+  const rel = old?.entrypoints?.[entry];
+  if (typeof rel !== "string" || !rel || rel.startsWith("/") || rel.includes("..")) return null;
+  return gitJson(ROOT, release.commit_sha, `${itemId}/${rel}`);
+}
+
+function checkPrGovernance(parsed, items, released, activeItems) {
   if (!parsed.prFiles) return;
   const fileList = fs.readFileSync(parsed.prFiles, "utf8");
   const changed = fileList.split(fileList.includes("\0") ? "\0" : /\r?\n/).filter(Boolean);
@@ -357,21 +384,36 @@ function checkPrGovernance(parsed, items, released) {
 
   for (const itemId of touchedItemIds) {
     const item = items.get(itemId);
-    const prior = [...released.values()].filter(release => release.id === itemId).sort((a, b) => compareVersions(b.version, a.version))[0];
+    const submitted = item?.manifest;
+    const prior = (submitted?.version && released.get(itemId + "@" + submitted.version))
+      || activeRelease(activeItems, released, itemId);
     const old = archivedManifest(itemId, prior);
     const existingOwner = (owners[itemId] || old?.owner_github || "").toLowerCase();
-    if (item?.manifest?.type === "skill" && !existingOwner && !v5Skill(item.manifest)) {
+    const templateEntry = submitted && Object.hasOwn(TEMPLATE_ENTRIES, submitted.type) ? TEMPLATE_ENTRIES[submitted.type] : undefined;
+    const communityTemplate = Boolean(templateEntry && typeof submitted?.owner_github === "string" &&
+      (submitted.owner_github.toLowerCase() !== "official" || Boolean(existingOwner && existingOwner !== "official")));
+    if (submitted?.type === "skill" && !existingOwner && !v5Skill(submitted)) {
       fail(`${itemId}: 新投稿 Skill 必须封存为 payload/SKILL.md`);
     }
-    if (item?.manifest?.type === "mcp" && !existingOwner && !v4Mcp(item.manifest)) {
+    if (submitted?.type === "mcp" && !existingOwner && !v4Mcp(submitted)) {
       fail(`${itemId}: 新投稿 MCP 必须声明 upstream 来源`);
     }
-    if (item?.manifest && (v5Skill(item.manifest) || v4Mcp(item.manifest))) {
-      const m = item.manifest;
+    if (submitted && (v5Skill(submitted) || v4Mcp(submitted) || communityTemplate)) {
+      const m = submitted;
       try {
         const files = localPackageFiles(item.absDir);
         const payload = sealedSkillPayload(m, files);
         const owner = m.owner_github.toLowerCase();
+        if (communityTemplate && (!githubLogin.test(owner) || typeof m.owner_github_id !== "string" || !githubId.test(m.owner_github_id))) {
+          fail(`${itemId}: 社区模板必须声明 GitHub 作者和字符串 owner_github_id`);
+        }
+        const archivedEntry = old?.entrypoints?.[templateEntry];
+        const expectedEntry = Boolean(prior) && typeof archivedEntry === "string"
+          ? archivedEntry
+          : `${templateEntry}.json`;
+        if (communityTemplate && m.entrypoints?.[templateEntry] !== expectedEntry) {
+          fail(`${itemId}: 社区模板须以 ${expectedEntry} 作为封存入口`);
+        }
         const ownerMismatch = Boolean(
           existingOwner && (owner !== existingOwner || (old?.owner_github_id && old.owner_github_id !== m.owner_github_id)),
         );
@@ -379,8 +421,10 @@ function checkPrGovernance(parsed, items, released) {
           fail(`${itemId}: 封存资源的原维护者身份不可在更新 PR 中替换`);
         }
         if (!reviewAdmins.some(admin => admin !== owner)) fail(`${itemId}: 需要独立管理员批准当前提交`);
-        const direct = parsed.prAuthor === owner && (!parsed.prAuthorId || parsed.prAuthorId === m.owner_github_id);
-        const reviewed = approverSet.has(owner) && (!parsed.approverIds || parsed.approverIds[owner] === m.owner_github_id);
+        const direct = parsed.prAuthor === owner &&
+          (parsed.prAuthorId === m.owner_github_id || (!communityTemplate && !parsed.prAuthorId));
+        const reviewed = approverSet.has(owner) &&
+          (parsed.approverIds ? parsed.approverIds[owner] === m.owner_github_id : !communityTemplate);
         const attested = parsed.appBots.includes(parsed.prAuthor) && validAuthorAttestation(envelopes, keyring, m, files);
         let officialInitiatorInvalid = false;
         if (owner === "official") {
@@ -410,13 +454,24 @@ function checkPrGovernance(parsed, items, released) {
     }
     if (existingOwner) {
       const platformOwned = existingOwner === "official";
+      const archivedOwnerId = typeof old?.owner_github_id === "string" && githubId.test(old.owner_github_id)
+        ? old.owner_github_id
+        : "";
+      const directOwner = parsed.prAuthor === existingOwner &&
+        (!archivedOwnerId || parsed.prAuthorId === archivedOwnerId);
+      const reviewedOwner = approverSet.has(existingOwner) &&
+        (!archivedOwnerId || parsed.approverIds?.[existingOwner] === archivedOwnerId);
       const ownerApproved = platformOwned
         ? reviewAdmins.length > 0
-        : parsed.prAuthor === existingOwner || approverSet.has(existingOwner);
+        : directOwner || reviewedOwner;
       if (!ownerApproved) {
         fail(`${itemId}: 修改已有资源必须获得原创建者 @${existingOwner} 的 Approve`);
       }
-      if (!reviewAdmins.some((a) => a !== existingOwner)) {
+      if (!reviewAdmins.some((a) => a !== existingOwner && (!archivedOwnerId || (
+        typeof parsed.approverIds?.[a] === "string"
+        && githubId.test(parsed.approverIds[a])
+        && parsed.approverIds[a] !== archivedOwnerId
+      )))) {
         fail(`${itemId}: 修改已有资源必须获得审核管理员的 Approve（Owner + Admin 双审）`);
       }
       if (item?.manifest && item.manifest.owner_github.toLowerCase() !== existingOwner && !adminSet.has(parsed.prAuthor)) {
@@ -462,12 +517,13 @@ const previousIndex = fs.existsSync(path.join(ROOT, "manifest.json"))
   ? readJson(path.join(ROOT, "manifest.json"), "manifest.json")
   : {};
 const released = new Map((previousIndex?.releases || []).map((r) => [r.id + "@" + r.version, r]));
+const activeItems = new Map((previousIndex?.items || []).map((entry) => [entry.id, entry]));
 
 for (const item of items.values()) {
-  validateItem(item, taxonomy, allIds, released);
+  validateItem(item, taxonomy, allIds, released, activeItems);
 }
 checkCycles(items);
-checkPrGovernance(opts, items, released);
+checkPrGovernance(opts, items, released, activeItems);
 if (!errors.length) {
   try {
     makeCatalog(readSnapshot(ROOT, null, previousIndex), previousIndex?.releases ? previousIndex : null);
