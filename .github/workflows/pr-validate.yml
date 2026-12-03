@@ -2,8 +2,13 @@ name: PR Market Validation & Dual Approval
 
 # All PR open/push/edit/review events enter through the unprivileged `review-event.yml` relay
 # (`pull_request` + `pull_request_review`, permissions: {}) and trigger this trusted main-branch
-# `workflow_run`. `pull_request_target` is intentionally unused (blocked by GitHub's Dec 2026
-# workflow execution protections on public repos). `/market-recheck` remains for manual reruns.
+# `workflow_run`. `pull_request_target` and `allow-unsafe-pr-checkout` are intentionally unused.
+#
+# Strict trust boundary across jobs:
+#   - `prepare`, `mark_pending`, `snapshot_reviews`, and `report` hold GitHub API permissions and
+#     NEVER fetch or check out any untrusted fork PR file.
+#   - `validate` is the ONLY job that fetches and checks out the verified two-parent PR preview;
+#     it runs in a fresh isolated VM with `permissions: {}`, zero secrets, and zero tokens.
 on:
   workflow_run:
     workflows: ["Market review event"]
@@ -119,24 +124,24 @@ jobs:
             });
             core.setOutput('marked', 'yes');
 
-  validate:
+  snapshot_reviews:
     needs: [prepare, mark_pending]
     if: needs.mark_pending.outputs.marked == 'yes'
     runs-on: ubuntu-latest
-    concurrency:
-      group: "market-pr-validate-${{ needs.prepare.outputs.number }}"
-      cancel-in-progress: false
+    # Metadata-only job: reads GitHub PR merge commit SHA/tree, current reviews, and PR body attestations.
+    # NEVER fetches or checks out any untrusted fork PR file.
     permissions:
       contents: read
       pull-requests: read
     outputs:
       approvers: ${{ steps.reviews.outputs.approvers }}
       approver_ids: ${{ steps.reviews.outputs.approver_ids }}
+      attestations_json: ${{ steps.reviews.outputs.attestations_json }}
       attestations_digest: ${{ steps.reviews.outputs.attestations_digest }}
       reviews_read: ${{ steps.reviews.outputs.read }}
-      validation_passed: ${{ steps.check.outputs.validation_passed }}
-      failure_kind: ${{ steps.check.outputs.failure_kind }}
-      status_description: ${{ steps.check.outputs.status_description }}
+      merge_commit_sha: ${{ steps.reviews.outputs.merge_commit_sha }}
+      merge_tree_sha: ${{ steps.reviews.outputs.merge_tree_sha }}
+      error_description: ${{ steps.reviews.outputs.error_description }}
     steps:
       - name: Check out trusted rules from the base commit
         uses: actions/checkout@v4
@@ -144,83 +149,231 @@ jobs:
           ref: ${{ needs.prepare.outputs.base }}
           path: rules
           persist-credentials: false
-      - name: Check out proposed merge as input data
-        uses: actions/checkout@v4
-        with:
-          ref: refs/pull/${{ needs.prepare.outputs.number }}/merge
-          path: candidate
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Verify exact PR and base revisions
-        env:
-          BASE: ${{ needs.prepare.outputs.base }}
-          HEAD_SHA: ${{ needs.prepare.outputs.head }}
-        run: |
-          test "$(git -C candidate rev-parse HEAD^1)" = "$BASE"
-          test "$(git -C candidate rev-parse HEAD^2)" = "$HEAD_SHA"
-          git -C candidate diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/market-changed"
-      - name: Read current GitHub reviews
+      - name: Pin two-parent merge preview and read current GitHub reviews
         id: reviews
         uses: actions/github-script@v7
         env:
           NUMBER: ${{ needs.prepare.outputs.number }}
+          BASE: ${{ needs.prepare.outputs.base }}
           HEAD_SHA: ${{ needs.prepare.outputs.head }}
         with:
           script: |
-            const fs = require('node:fs');
             const {createHash} = require('node:crypto');
             const {currentApprovalRecords} = await import(process.env.GITHUB_WORKSPACE + '/rules/scripts/reviews.mjs');
             const {attestationsFromBody} = await import(process.env.GITHUB_WORKSPACE + '/rules/scripts/author-attestation.mjs');
-            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.NUMBER)});
-            if (pr.head.sha !== process.env.HEAD_SHA) throw Error('PR head changed during validation');
+            const {owner, repo} = context.repo;
+            const number = Number(process.env.NUMBER);
+            const baseSha = process.env.BASE;
+            const headSha = process.env.HEAD_SHA;
+            const sha40 = /^[0-9a-f]{40}$/;
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            let pr = null;
+            let mergeCommitSha = null;
+            let mergeTreeSha = null;
+            let lastReason = 'GitHub merge preview not ready';
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              ({data: pr} = await github.rest.pulls.get({owner, repo, pull_number: number}));
+              if (pr.state !== 'open' || pr.base.ref !== 'main' || pr.base.repo.full_name !== owner + '/' + repo) {
+                throw Error('PR is no longer open against main');
+              }
+              if (pr.head.sha !== headSha) {
+                throw Error('PR head changed during validation');
+              }
+              if (pr.mergeable === false) {
+                core.setOutput('error_description', 'PR has merge conflicts; rebase onto main');
+                throw Error('PR has merge conflicts; rebase onto main');
+              }
+              if (sha40.test(pr.merge_commit_sha || '')) {
+                const {data: commit} = await github.rest.git.getCommit({owner, repo, commit_sha: pr.merge_commit_sha});
+                const parents = (commit.parents || []).map((p) => p.sha);
+                if (parents.length === 2 && parents[0] === baseSha && parents[1] === headSha && sha40.test(commit.tree?.sha || '')) {
+                  mergeCommitSha = pr.merge_commit_sha;
+                  mergeTreeSha = commit.tree.sha;
+                  break;
+                }
+                lastReason = `GitHub merge preview parents (${parents.join(',')}) do not match [${baseSha}, ${headSha}]`;
+              }
+              if (attempt < 6) await sleep(2500);
+            }
+            if (!mergeCommitSha || !mergeTreeSha) {
+              core.setOutput('error_description', lastReason.slice(0, 140));
+              throw Error(lastReason);
+            }
+
             const proof = JSON.stringify(attestationsFromBody(pr.body));
-            fs.writeFileSync(process.env.RUNNER_TEMP + '/market-attestations.json', proof);
-            core.setOutput('attestations_digest', createHash('sha256').update(proof).digest('hex'));
+            if (proof.length > 65536) {
+              core.setOutput('error_description', 'PR author-attestation payload exceeds size limit');
+              throw Error('PR author-attestation payload exceeds size limit');
+            }
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
-              ...context.repo,
-              pull_number: Number(process.env.NUMBER),
+              owner,
+              repo,
+              pull_number: number,
               per_page: 100,
             });
-            const records = currentApprovalRecords(reviews, process.env.HEAD_SHA);
+            const records = currentApprovalRecords(reviews, headSha);
+            core.setOutput('merge_commit_sha', mergeCommitSha);
+            core.setOutput('merge_tree_sha', mergeTreeSha);
+            core.setOutput('attestations_json', proof);
+            core.setOutput('attestations_digest', createHash('sha256').update(proof).digest('hex'));
             core.setOutput('approvers', records.map(([login]) => login).join(','));
             core.setOutput('approver_ids', JSON.stringify(Object.fromEntries(records)));
             core.setOutput('read', 'yes');
-      - name: Validate using only base-branch code
-        id: check
+
+  validate:
+    needs: [prepare, mark_pending, snapshot_reviews]
+    if: needs.snapshot_reviews.outputs.reviews_read == 'yes'
+    runs-on: ubuntu-latest
+    # Isolated container sandbox: host NEVER checks out any untrusted fork file.
+    # The container runs non-root (65534:65534), --read-only, --cap-drop=ALL, no-new-privileges,
+    # ephemeral noexec/nosuid tmpfs /work, with ZERO runner tokens, ZERO secrets, ZERO command
+    # channels, and ZERO Actions cache access.
+    concurrency:
+      group: "market-pr-validate-${{ needs.prepare.outputs.number }}"
+      cancel-in-progress: false
+    permissions: {}
+    outputs:
+      validation_passed: ${{ steps.check.outputs.validation_passed }}
+      failure_kind: ${{ steps.check.outputs.failure_kind }}
+      status_description: ${{ steps.check.outputs.status_description }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Fetch trusted base rules anonymously (zero credentials, no fork files on host)
         env:
           BASE: ${{ needs.prepare.outputs.base }}
+          REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git -c credential.helper= -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.fsmonitor=false -c filter.lfs.smudge=cat -c filter.lfs.process= init --quiet rules
+          git -C rules -c credential.helper= -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.fsmonitor=false -c filter.lfs.smudge=cat -c filter.lfs.process= fetch --quiet --no-tags "$REMOTE_URL" refs/heads/main
+          git -C rules -c credential.helper= -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.fsmonitor=false -c filter.lfs.smudge=cat -c filter.lfs.process= checkout --quiet --detach "$BASE"
+          test "$(git -C rules rev-parse HEAD)" = "$BASE"
+      - name: Validate two-parent PR preview inside isolated container sandbox
+        id: check
+        env:
+          REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          NUMBER: ${{ needs.prepare.outputs.number }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head }}
+          MERGE_COMMIT_SHA: ${{ needs.snapshot_reviews.outputs.merge_commit_sha }}
+          MERGE_TREE_SHA: ${{ needs.snapshot_reviews.outputs.merge_tree_sha }}
           AUTHOR: ${{ needs.prepare.outputs.author }}
           AUTHOR_ID: ${{ needs.prepare.outputs.author_id }}
-          APPROVERS: ${{ steps.reviews.outputs.approvers }}
-          APPROVER_IDS: ${{ steps.reviews.outputs.approver_ids }}
+          APPROVERS: ${{ needs.snapshot_reviews.outputs.approvers }}
+          APPROVER_IDS: ${{ needs.snapshot_reviews.outputs.approver_ids }}
+          ATTESTATIONS_JSON: ${{ needs.snapshot_reviews.outputs.attestations_json }}
+          ATTESTATIONS_DIGEST: ${{ needs.snapshot_reviews.outputs.attestations_digest }}
           MARKET_ADMINS: ${{ vars.MARKET_ADMINS || 'Xiao-Lu-Liu,liuxiaolu-working' }}
           MARKET_APP_BOTS: ${{ vars.MARKET_APP_BOTS || 'shiko-market[bot]' }}
           MARKET_INTAKE_PUBKEYS: ${{ vars.MARKET_INTAKE_PUBKEYS }}
           MARKET_REPO: ${{ github.repository }}
         run: |
-          node rules/scripts/ci-validate.mjs \
-            --rules-dir rules \
-            --candidate-dir candidate \
-            --base-ref "$BASE" \
-            --pr-files "$RUNNER_TEMP/market-changed" \
-            --pr-author "$AUTHOR" \
-            --pr-author-id "$AUTHOR_ID" \
-            --approvers "$APPROVERS" \
-            --approver-ids "$APPROVER_IDS" \
-            --admins "$MARKET_ADMINS" \
-            --app-bots "$MARKET_APP_BOTS" \
-            --author-attestation "$RUNNER_TEMP/market-attestations.json" \
-            --github-output "$GITHUB_OUTPUT" \
-            --summary-file "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          in_dir="$RUNNER_TEMP/sandbox-in"
+          out_dir="$RUNNER_TEMP/sandbox-out"
+          rm -rf "$in_dir" "$out_dir"
+          mkdir -p "$in_dir" "$out_dir"
+          chmod 0777 "$out_dir"
+          node -e '
+            const fs = require("node:fs");
+            const {createHash} = require("node:crypto");
+            const proof = process.env.ATTESTATIONS_JSON || "[]";
+            if (createHash("sha256").update(proof).digest("hex") !== process.env.ATTESTATIONS_DIGEST) {
+              throw Error("attestations digest mismatch");
+            }
+            fs.writeFileSync(process.argv[1], proof);
+          ' "$in_dir/market-attestations.json"
+          chmod 0444 "$in_dir/market-attestations.json"
+
+          docker_rc=0
+          docker run --rm \
+            --log-driver=none \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            --user 65534:65534 \
+            --tmpfs /work:rw,noexec,nosuid,size=1g \
+            --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+            -v "$PWD/rules:/rules:ro" \
+            -v "$in_dir:/in:ro" \
+            -v "$out_dir:/out:rw" \
+            -e HOME=/tmp \
+            -e GIT_TERMINAL_PROMPT=0 \
+            -e GIT_CONFIG_NOSYSTEM=1 \
+            -e GIT_CONFIG_GLOBAL=/dev/null \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0='*' \
+            -e REMOTE_URL="$REMOTE_URL" \
+            -e NUMBER="$NUMBER" \
+            -e BASE="$BASE" \
+            -e HEAD_SHA="$HEAD_SHA" \
+            -e MERGE_COMMIT_SHA="$MERGE_COMMIT_SHA" \
+            -e MERGE_TREE_SHA="$MERGE_TREE_SHA" \
+            -e AUTHOR="$AUTHOR" \
+            -e AUTHOR_ID="$AUTHOR_ID" \
+            -e APPROVERS="$APPROVERS" \
+            -e APPROVER_IDS="$APPROVER_IDS" \
+            -e MARKET_ADMINS="$MARKET_ADMINS" \
+            -e MARKET_APP_BOTS="$MARKET_APP_BOTS" \
+            -e MARKET_INTAKE_PUBKEYS="$MARKET_INTAKE_PUBKEYS" \
+            -e MARKET_REPO="$MARKET_REPO" \
+            node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e \
+            bash -euo pipefail -c '
+              node /rules/scripts/fetch-pr-candidate.mjs \
+                --rules-dir /rules \
+                --candidate-dir /work/candidate \
+                --changed-files /work/market-changed \
+                --remote-url "$REMOTE_URL" \
+                --pr-number "$NUMBER" \
+                --base-sha "$BASE" \
+                --head-sha "$HEAD_SHA" \
+                --merge-commit-sha "$MERGE_COMMIT_SHA" \
+                --merge-tree-sha "$MERGE_TREE_SHA" \
+                --error-json /out/result.json
+              node /rules/scripts/ci-validate.mjs \
+                --rules-dir /rules \
+                --candidate-dir /work/candidate \
+                --base-ref "$BASE" \
+                --pr-files /work/market-changed \
+                --pr-author "$AUTHOR" \
+                --pr-author-id "$AUTHOR_ID" \
+                --approvers "$APPROVERS" \
+                --approver-ids "$APPROVER_IDS" \
+                --admins "$MARKET_ADMINS" \
+                --app-bots "$MARKET_APP_BOTS" \
+                --author-attestation /in/market-attestations.json \
+                --result-json /out/result.json \
+                --summary-file /out/summary.md
+            ' 2>&1 | node rules/scripts/capture-step-diagnostics.mjs container || docker_rc=$?
+
+          if [ -f "$out_dir/result.json" ]; then
+            if ! node rules/scripts/ci-validate.mjs --emit-host-outputs \
+              --result-json "$out_dir/result.json" \
+              --summary-file "$out_dir/summary.md" \
+              --github-output "$GITHUB_OUTPUT" \
+              --step-summary "$GITHUB_STEP_SUMMARY" \
+              2>&1 | node rules/scripts/capture-step-diagnostics.mjs import; then
+              echo "Validation result could not be imported. See the job summary." >&2
+              exit 1
+            fi
+          elif [ "$docker_rc" -eq 0 ]; then
+            echo "Validation result is missing. See the job summary." >&2
+            exit 1
+          fi
+          echo "See the job summary for validation diagnostics."
+          exit "$docker_rc"
 
   report:
-    needs: [prepare, mark_pending, validate]
+    needs: [prepare, mark_pending, snapshot_reviews, validate]
     if: always() && needs.mark_pending.outputs.marked == 'yes'
     runs-on: ubuntu-latest
     # Shared serialized status-write queue for both automatic (fork or same-repo) and manual `/market-recheck` runs.
+    # NEVER fetches or checks out any untrusted fork PR file.
     concurrency:
       group: "market-pr-status-${{ needs.prepare.outputs.number }}"
       cancel-in-progress: false
@@ -239,13 +392,15 @@ jobs:
           NUMBER: ${{ needs.prepare.outputs.number }}
           HEAD_SHA: ${{ needs.prepare.outputs.head }}
           BASE: ${{ needs.prepare.outputs.base }}
+          SNAPSHOT_JOB_RESULT: ${{ needs.snapshot_reviews.result }}
+          SNAPSHOT_ERROR: ${{ needs.snapshot_reviews.outputs.error_description }}
           VALIDATE_JOB_RESULT: ${{ needs.validate.result }}
           VALIDATION_PASSED: ${{ needs.validate.outputs.validation_passed }}
           STATUS_DESCRIPTION: ${{ needs.validate.outputs.status_description }}
-          APPROVERS: ${{ needs.validate.outputs.approvers }}
-          APPROVER_IDS: ${{ needs.validate.outputs.approver_ids }}
-          ATTESTATIONS_DIGEST: ${{ needs.validate.outputs.attestations_digest }}
-          REVIEWS_READ: ${{ needs.validate.outputs.reviews_read }}
+          APPROVERS: ${{ needs.snapshot_reviews.outputs.approvers }}
+          APPROVER_IDS: ${{ needs.snapshot_reviews.outputs.approver_ids }}
+          ATTESTATIONS_DIGEST: ${{ needs.snapshot_reviews.outputs.attestations_digest }}
+          REVIEWS_READ: ${{ needs.snapshot_reviews.outputs.reviews_read }}
         with:
           script: |
             const {owner, repo} = context.repo;
@@ -266,13 +421,14 @@ jobs:
             const {data: baseRef} = await github.rest.git.getRef({owner, repo, ref: 'heads/main'});
             if (baseRef.object.sha !== process.env.BASE) return;
             const passed =
+              process.env.SNAPSHOT_JOB_RESULT === 'success' &&
               process.env.VALIDATE_JOB_RESULT === 'success' &&
               process.env.VALIDATION_PASSED === 'true' &&
               process.env.REVIEWS_READ === 'yes';
             const state = passed ? 'success' : 'failure';
             const rawDesc = passed
               ? 'Market package and independent approvals verified'
-              : (process.env.STATUS_DESCRIPTION || 'Market validation infrastructure check failed');
+              : (process.env.STATUS_DESCRIPTION || process.env.SNAPSHOT_ERROR || 'Market validation infrastructure check failed');
             const description = rawDesc.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
             await github.rest.repos.createCommitStatus({
               owner,
