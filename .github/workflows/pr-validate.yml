@@ -321,7 +321,7 @@ jobs:
             -e MARKET_APP_BOTS="$MARKET_APP_BOTS" \
             -e MARKET_INTAKE_PUBKEYS="$MARKET_INTAKE_PUBKEYS" \
             -e MARKET_REPO="$MARKET_REPO" \
-            node:22-bookworm \
+            node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e \
             bash -euo pipefail -c '
               node /rules/scripts/fetch-pr-candidate.mjs \
                 --rules-dir /rules \
