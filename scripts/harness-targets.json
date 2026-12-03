@@ -13,6 +13,18 @@
   },
   "opencode-cli": {
     "adapter": "vortex.adapter.opencode",
-    "source": "https://github.com/shiko-ai/market-of-ai/blob/1c429b20240656ec7b8b2a008897f953c8fc3b13/harness-adapters/opencode/src/location.ts"
+    "source": "https://github.com/shiko-ai/market-of-ai/blob/0bb09bea9591b58763c809d4b4265b2f97313edb/harness-adapters/opencode/src/shared.ts"
+  },
+  "dsh-cli": {
+    "adapter": "vortex.adapter.dsh",
+    "source": "https://github.com/shiko-ai/market-of-ai/blob/0bb09bea9591b58763c809d4b4265b2f97313edb/harness-adapters/dsh/src/shared.ts"
+  },
+  "kimi-cli": {
+    "adapter": "vortex.adapter.kimi",
+    "source": "https://github.com/shiko-ai/market-of-ai/blob/0bb09bea9591b58763c809d4b4265b2f97313edb/harness-adapters/kimi/src/shared.ts"
+  },
+  "zcode-cli": {
+    "adapter": "vortex.adapter.zcode",
+    "source": "https://github.com/shiko-ai/market-of-ai/blob/0bb09bea9591b58763c809d4b4265b2f97313edb/harness-adapters/zcode/src/shared.ts"
   }
 }
