@@ -321,11 +321,32 @@ export function runCiValidation(opts) {
 
 const ALLOWED_FAILURE_KINDS = new Set(["none", "awaiting_approval", "validation_error", "manifest_error", "infra_error"]);
 
+// The container has exited before the host opens these two result files.
+function readSandboxOutput(file, limit, truncate = false) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw Error("沙箱输出必须是普通文件");
+    if (!truncate && stat.size > limit) throw Error("沙箱结果超过大小上限");
+    const bytes = Buffer.alloc(Math.min(stat.size, limit));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (count === 0) break;
+      offset += count;
+    }
+    return bytes.toString("utf8", 0, offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function emitHostOutputsFromResultJson({ resultJsonPath, summaryPath, githubOutputPath, stepSummaryPath }) {
   if (!resultJsonPath || !fs.existsSync(resultJsonPath)) {
     throw Error("沙箱未产出校验结果文件: " + resultJsonPath);
   }
-  const raw = JSON.parse(fs.readFileSync(resultJsonPath, "utf8"));
+  const raw = JSON.parse(readSandboxOutput(resultJsonPath, 16 * 1024));
   if (!raw || typeof raw !== "object" || typeof raw.validation_passed !== "boolean") {
     throw Error("沙箱结果缺少合法布尔字段 validation_passed");
   }
@@ -336,15 +357,15 @@ export function emitHostOutputsFromResultJson({ resultJsonPath, summaryPath, git
     throw Error("沙箱结果状态矛盾: validation_passed=true 时 failure_kind 必须为 none");
   }
   const description = sanitizeStatusDescription(raw.status_description || "Market validation finished");
+  const summary = summaryPath && stepSummaryPath && fs.existsSync(summaryPath)
+    ? readSandboxOutput(summaryPath, 128 * 1024, true) : undefined;
   writeGithubOutputs(githubOutputPath, {
     validation_passed: raw.validation_passed ? "true" : "false",
     failure_kind: raw.failure_kind,
     status_description: description,
   });
-  if (summaryPath && stepSummaryPath && fs.existsSync(summaryPath)) {
-    const summaryBytes = fs.readFileSync(summaryPath);
-    const capped = summaryBytes.subarray(0, 128 * 1024).toString("utf8");
-    fs.appendFileSync(stepSummaryPath, capped + "\n", "utf8");
+  if (summary !== undefined) {
+    fs.appendFileSync(stepSummaryPath, summary + "\n", "utf8");
   }
   return {
     validation_passed: raw.validation_passed,

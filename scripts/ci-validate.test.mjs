@@ -578,6 +578,14 @@ print(json.dumps({"pr_validate": pv, "review_event": re, "build_manifest": bm}))
 
     fs.writeFileSync(resPath, JSON.stringify({ validation_passed: "true", failure_kind: "none", status_description: "non-bool" }));
     assert.throws(() => emitHostOutputsFromResultJson({ resultJsonPath: resPath, githubOutputPath: outPath }), /布尔字段/);
+
+    fs.writeFileSync(resPath, Buffer.alloc(16 * 1024 + 1, " "));
+    assert.throws(() => emitHostOutputsFromResultJson({ resultJsonPath: resPath, githubOutputPath: outPath }), /大小上限/);
+    fs.writeFileSync(resPath, JSON.stringify({ validation_passed: true, failure_kind: "none" }));
+    fs.writeFileSync(sumPath, "a".repeat(128 * 1024) + "end");
+    fs.writeFileSync(stepSumPath, "");
+    emitHostOutputsFromResultJson({ resultJsonPath: resPath, summaryPath: sumPath, githubOutputPath: outPath, stepSummaryPath: stepSumPath });
+    assert.equal(fs.readFileSync(stepSumPath, "utf8"), "a".repeat(128 * 1024) + "\n");
   } finally {
     fs.rmSync(emitDir, { recursive: true, force: true });
   }
